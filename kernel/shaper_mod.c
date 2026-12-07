@@ -33,6 +33,7 @@
 #include "linux/sched/signal.h"
 #include "linux/sprintf.h"
 #include "linux/stddef.h"
+#include "linux/thread_info.h"
 #include "linux/timekeeping.h"
 #include "linux/tracepoint-defs.h"
 #include "linux/types.h"
@@ -60,6 +61,7 @@
 #include <linux/seq_file.h>
 #include <linux/bitmap.h>
 #include <linux/kfifo.h>
+# include <linux/sched/signal.h>
 
 
 /* ========================================================================
@@ -127,7 +129,6 @@ static struct tracepoint* found_swith = NULL;
 static struct tracepoint* found_wakeup = NULL;
 static struct delayed_work event_work;
 static struct proc_dir_entry *my_dir;
-static struct proc_dir_entry *my_dir_history;
 
 
 /* ========================================================================
@@ -403,19 +404,33 @@ static int __init start_m(void) {
   }
   //
   struct task_struct *p, *t;
+  mutex_lock(&sleeping_tasks_mutex);
   rcu_read_lock();
   for_each_process_thread(p, t){
     struct sleeping_task *task;
-    if ((READ_ONCE(p->__state) & (TASK_UNINTERRUPTIBLE | TASK_NOLOAD)) == TASK_UNINTERRUPTIBLE) {
-      set_bit(t->pid, my_bit_map);
-      task->pid = t->pid;
-      task->sleep_start = t->stats.block_start;
-      get_task_comm(task->comm, t);
-}
 
+    if ((READ_ONCE(t->__state) & (TASK_UNINTERRUPTIBLE | TASK_NOLOAD)) != TASK_UNINTERRUPTIBLE) {
+      continue;
+    }
+    if (t->pid <= 0 || t->pid >= MAX_PID_DEFINE){
+        continue;
+    }
+    if(test_and_set_bit(t->pid, my_bit_map)){
+      continue;
+    }
+    task = kzalloc(sizeof(*task), GFP_ATOMIC);
+    if (!task){
+      clear_bit(t->pid, my_bit_map);
+      continue;
+    }
+
+    task->pid = t->pid;
+    task->sleep_start = ktime_get_ns();
+    get_task_comm(task->comm, t);
+    list_add_tail(&task->list, &sleeping_tasks);
   }
   rcu_read_unlock();
-
+  mutex_unlock(&sleeping_tasks_mutex);
   //
   schedule_delayed_work(&event_work, msecs_to_jiffies(100));
   pr_info("hello\n");
