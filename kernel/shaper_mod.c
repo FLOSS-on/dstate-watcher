@@ -18,7 +18,9 @@
 /* ========================================================================
  * 1. ЗАГОЛОВКИ
  * ======================================================================== */
+#include "asm-generic/bitops/instrumented-atomic.h"
 #include "asm-generic/errno-base.h"
+#include "asm-generic/rwonce.h"
 #include "linux/bitops.h"
 #include "linux/cpumask.h"
 #include "linux/gfp_types.h"
@@ -28,6 +30,8 @@
 #include "linux/llist.h"
 #include "linux/percpu-defs.h"
 #include "linux/printk.h"
+#include "linux/sched/signal.h"
+#include "linux/sprintf.h"
 #include "linux/stddef.h"
 #include "linux/timekeeping.h"
 #include "linux/tracepoint-defs.h"
@@ -64,6 +68,7 @@
 MODULE_LICENSE("GPL");
 #define MAX_PID_DEFINE 4194304
 #define EVENTS_PER_CPU 1024
+#define HISTORY_FIFO_SIZE 4096
 
 
 /* ========================================================================
@@ -97,6 +102,12 @@ struct cpu_event_buf{
   DECLARE_KFIFO_PTR(fifo, struct sleep_event);
 };
 
+struct history_event {
+  pid_t pid;
+  char comm[TASK_COMM_LEN];
+  u64 sleep_start;
+  u64 duration;
+};
 
 /* ========================================================================
  * 4. ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ
@@ -104,16 +115,19 @@ struct cpu_event_buf{
 static LIST_HEAD(sleeping_tasks);
 // блокировка
 static DEFINE_MUTEX(sleeping_tasks_mutex);
+static DEFINE_MUTEX(history_read_mutex);
 
 static DEFINE_PER_CPU(int, in_sched_probe);
 static unsigned long *my_bit_map;
 
 static DEFINE_PER_CPU(struct cpu_event_buf, event_bufs);
+static DECLARE_KFIFO_PTR(history_fifo, struct history_event);
 
 static struct tracepoint* found_swith = NULL;
 static struct tracepoint* found_wakeup = NULL;
 static struct delayed_work event_work;
 static struct proc_dir_entry *my_dir;
+static struct proc_dir_entry *my_dir_history;
 
 
 /* ========================================================================
@@ -181,6 +195,33 @@ static const struct proc_ops my_proc_ops = {
     .proc_release = seq_release,
 };
 
+static ssize_t history_read(struct file *file, char __user *buf, size_t count, loff_t *ppos){
+  struct history_event ev;
+  char line[128];
+  int len;
+  size_t copied =0;
+  if (mutex_lock_interruptible(&history_read_mutex)){
+    return -ERESTARTSYS;
+  }
+  while (kfifo_peek(&history_fifo, &ev)) {
+    len = scnprintf(line, sizeof(line), "PID:%d|Comm:%-16s|Start:%llu|Dur:%llu\n",ev.pid, ev.comm, ev.sleep_start, ev.duration);
+    if (len > count - copied){
+      break;
+    }
+    if (copy_to_user(buf+copied, line, len)){
+      mutex_unlock(&history_read_mutex);
+      return -EFAULT;
+    }
+
+    kfifo_skip(&history_fifo);
+    copied += len;
+  }
+  mutex_unlock(&history_read_mutex);
+  return copied;
+}
+static const struct proc_ops history_proc_ops = {
+    .proc_read = history_read,
+};
 
 /* ========================================================================
  * 7. ОТЛОЖЕННАЯ РАБОТА (work)
@@ -226,8 +267,15 @@ static void pars_event_llist_in_sleeping_tasks(struct work_struct* work) {
       case SLEEP_NO:{
         struct sleeping_task* task_search_values;
         struct sleeping_task* next_task_adrress;
+        struct history_event history_ivent;
         list_for_each_entry_safe(task_search_values, next_task_adrress, &sleeping_tasks, list){
           if(temp_ev.pid == task_search_values->pid){
+            history_ivent.pid = task_search_values->pid;
+            strscpy(history_ivent.comm, task_search_values->comm, TASK_COMM_LEN);
+            history_ivent.sleep_start = task_search_values->sleep_start;
+            history_ivent.duration = temp_ev.time_event_start - task_search_values->sleep_start;
+            kfifo_put(&history_fifo, history_ivent);
+
             list_del(&task_search_values->list);
             kfree(task_search_values);
             break;
@@ -265,7 +313,6 @@ static void probe_sched_switch(void* data, bool preempt, struct task_struct* pre
       set_bit(prev->pid, my_bit_map);
 
   }
-
 
 out_dec:
     this_cpu_dec(in_sched_probe);
@@ -319,21 +366,29 @@ static int __init start_m(void) {
   if(err){
     goto err_bitmap;
   }
+  err = kfifo_alloc(&history_fifo, HISTORY_FIFO_SIZE, GFP_KERNEL);
+ if(err){
+    goto err_fifos;
+  }
   for_each_kernel_tracepoint(find_tp, &sw);
   for_each_kernel_tracepoint(find_tp, &wk);
   if (!sw.tp || !wk.tp) {
     pr_err("свичь не найден ");
     err = -ENOENT;
-    goto err_fifos;
+    goto err_kfifo;
   }
   found_swith = sw.tp;
   found_wakeup = wk.tp;
   my_dir = proc_mkdir("my_dir", NULL);
   if(!my_dir){
     err = -ENOMEM;
-    goto err_fifos;
+    goto err_kfifo;
   }
   if(!proc_create("dstat_info", 0400, my_dir, &my_proc_ops)){
+    err = -ENOMEM;
+    goto err_proc;
+  }
+   if(!proc_create("history", 0400, my_dir, &history_proc_ops)){
     err = -ENOMEM;
     goto err_proc;
   }
@@ -346,6 +401,22 @@ static int __init start_m(void) {
   if(err){
     goto err_unreg_switch;
   }
+  //
+  struct task_struct *p, *t;
+  rcu_read_lock();
+  for_each_process_thread(p, t){
+    struct sleeping_task *task;
+    if ((READ_ONCE(p->__state) & (TASK_UNINTERRUPTIBLE | TASK_NOLOAD)) == TASK_UNINTERRUPTIBLE) {
+      set_bit(t->pid, my_bit_map);
+      task->pid = t->pid;
+      task->sleep_start = t->stats.block_start;
+      get_task_comm(task->comm, t);
+}
+
+  }
+  rcu_read_unlock();
+
+  //
   schedule_delayed_work(&event_work, msecs_to_jiffies(100));
   pr_info("hello\n");
   return 0;
@@ -354,6 +425,8 @@ static int __init start_m(void) {
 	  tracepoint_synchronize_unregister();
   err_proc:
     proc_remove(my_dir);
+  err_kfifo:
+    kfifo_free(&history_fifo);
   err_fifos:
     free_fifos();
   err_bitmap:
@@ -369,6 +442,7 @@ static void __exit stop_m(void) {
   tracepoint_probe_unregister(found_wakeup, probe_sched_wakeup, NULL);
   tracepoint_synchronize_unregister();
   cancel_delayed_work_sync(&event_work);
+  kfifo_free(&history_fifo);
   free_fifos();
   mutex_lock(&sleeping_tasks_mutex);
   list_for_each_entry_safe(node_main_struct, next_main_struct, &sleeping_tasks, list){
