@@ -20,6 +20,7 @@ type SleepTask struct {
 }
 
 var ProcPath string = "/proc/my_dir/dstat_info"
+var HistoryPath string = "/proc/my_dir/history"
 
 func main() {
 	app := tview.NewApplication()
@@ -109,6 +110,36 @@ func main() {
 
 			})
 
+			<-ticker.C
+		}
+	}()
+	file, err := os.OpenFile("dstat_history.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		panic(err)
+	}
+	defer file.Close()
+	go func() {
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		buf := make([]byte, 32*1024)
+		for {
+			tmpf, err := os.Open(HistoryPath)
+			if err != nil {
+				app.Stop()
+				println(err.Error())
+				return
+			}
+
+			historyByits, err := tmpf.Read(buf)
+			tmpf.Close()
+			if err != nil && err != io.EOF {
+				app.Stop()
+				println(err.Error())
+				return
+			}
+			if historyByits > 0 {
+				file.Write(buf[:historyByits])
+			}
 			<-ticker.C
 		}
 	}()
