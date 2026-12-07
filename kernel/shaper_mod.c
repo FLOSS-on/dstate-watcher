@@ -18,50 +18,27 @@
 /* ========================================================================
  * 1. ЗАГОЛОВКИ
  * ======================================================================== */
-#include "asm-generic/bitops/instrumented-atomic.h"
-#include "asm-generic/errno-base.h"
-#include "asm-generic/rwonce.h"
-#include "linux/bitops.h"
-#include "linux/cpumask.h"
-#include "linux/gfp_types.h"
-#include "linux/jiffies.h"
-#include "linux/kasan.h"
-#include "linux/limits.h"
-#include "linux/llist.h"
-#include "linux/percpu-defs.h"
-#include "linux/printk.h"
-#include "linux/sched/signal.h"
-#include "linux/sprintf.h"
-#include "linux/stddef.h"
-#include "linux/thread_info.h"
-#include "linux/timekeeping.h"
-#include "linux/tracepoint-defs.h"
-#include "linux/types.h"
-#include "linux/workqueue_types.h"
-#include <linux/cleanup.h>
-#include <linux/errno.h>
-#include <linux/fs.h>
-#include <linux/init.h>
-#include <linux/kernel.h>
-#include <linux/ktime.h>
-#include <linux/list.h>
-#include <linux/llist.h>
 #include <linux/module.h>
-#include <linux/pid.h>
-#include <linux/sched.h>
-#include <linux/slab.h>
-#include <linux/spinlock.h>
-#include <linux/string.h>
-#include <linux/tracepoint.h>
-#include <linux/uaccess.h>
-#include <linux/workqueue.h>
-#include <linux/mutex.h>
-#include <linux/percpu.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/fs.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/uaccess.h>
+#include <linux/slab.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/bitmap.h>
+#include <linux/bitops.h>
 #include <linux/kfifo.h>
-# include <linux/sched/signal.h>
+#include <linux/percpu.h>
+#include <linux/workqueue.h>
+#include <linux/ktime.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/tracepoint.h>
+#include <linux/string.h>
+#include <linux/errno.h>
 
 
 /* ========================================================================
