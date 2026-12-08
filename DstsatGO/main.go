@@ -44,7 +44,6 @@ func main() {
 	drawHeader()
 
 	go func() {
-		buf := make([]byte, 32*1024)
 		ticker := time.NewTicker(300 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -56,9 +55,9 @@ func main() {
 				return
 			}
 
-			n, err := tmpf.Read(buf)
+			data, err := io.ReadAll(tmpf)
 			tmpf.Close()
-			if err != nil && err != io.EOF {
+			if err != nil {
 				app.Stop()
 				println(err.Error())
 				return
@@ -69,7 +68,7 @@ func main() {
 			nowNs := uint64(ts.Sec)*1_000_000_000 + uint64(ts.Nsec)
 
 			var currentTasks []SleepTask
-			lines := bytes.Split(buf[:n], []byte("\n"))
+			lines := bytes.Split(data, []byte("\n"))
 
 			for _, line := range lines {
 				if len(line) == 0 {
@@ -121,7 +120,6 @@ func main() {
 	go func() {
 		ticker := time.NewTicker(300 * time.Millisecond)
 		defer ticker.Stop()
-		buf := make([]byte, 32*1024)
 		for {
 			tmpf, err := os.Open(HistoryPath)
 			if err != nil {
@@ -130,15 +128,15 @@ func main() {
 				return
 			}
 
-			historyByits, err := tmpf.Read(buf)
+			historyBytes, err := io.ReadAll(tmpf)
 			tmpf.Close()
-			if err != nil && err != io.EOF {
+			if err != nil {
 				app.Stop()
 				println(err.Error())
 				return
 			}
-			if historyByits > 0 {
-				file.Write(buf[:historyByits])
+			if len(historyBytes) > 0 {
+				file.Write(historyBytes)
 			}
 			<-ticker.C
 		}
