@@ -248,11 +248,14 @@ static void pars_event_llist_in_sleeping_tasks(struct work_struct* work) {
         struct history_event history_ivent;
         list_for_each_entry_safe(task_search_values, next_task_adrress, &sleeping_tasks, list){
           if(temp_ev.pid == task_search_values->pid){
-            history_ivent.pid = task_search_values->pid;
-            strscpy(history_ivent.comm, task_search_values->comm, TASK_COMM_LEN);
-            history_ivent.sleep_start = task_search_values->sleep_start;
-            history_ivent.duration = temp_ev.time_event_start - task_search_values->sleep_start;
-            kfifo_put(&history_fifo, history_ivent);
+            u64 dur = temp_ev.time_event_start - task_search_values->sleep_start;
+            if (dur >= 50000000ULL) {
+              history_ivent.pid = task_search_values->pid;
+              strscpy(history_ivent.comm, task_search_values->comm, TASK_COMM_LEN);
+              history_ivent.sleep_start = task_search_values->sleep_start;
+              history_ivent.duration = dur;
+              kfifo_put(&history_fifo, history_ivent);
+            }
 
             list_del(&task_search_values->list);
             kfree(task_search_values);
