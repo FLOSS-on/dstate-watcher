@@ -96,7 +96,6 @@ static LIST_HEAD(sleeping_tasks);
 static DEFINE_MUTEX(sleeping_tasks_mutex);
 static DEFINE_MUTEX(history_read_mutex);
 
-static DEFINE_PER_CPU(int, in_sched_probe);
 static unsigned long *my_bit_map;
 
 static DEFINE_PER_CPU(struct cpu_event_buf, event_bufs);
@@ -267,6 +266,23 @@ static void pars_event_llist_in_sleeping_tasks(struct work_struct* work) {
     }
 
   }
+  struct sleeping_task *pos, *n;
+  struct task_struct *t;
+  u64 now = ktime_get_ns();
+
+  rcu_read_lock();
+  list_for_each_entry_safe(pos, n, &sleeping_tasks, list) {
+    if (now > pos->sleep_start && (now - pos->sleep_start) > 500000000ULL) {
+      t = pid_task(find_vpid(pos->pid), PIDTYPE_PID);
+      if (!t || (READ_ONCE(t->__state) & (TASK_UNINTERRUPTIBLE | TASK_NOLOAD)) != TASK_UNINTERRUPTIBLE) {
+        clear_bit(pos->pid, my_bit_map);
+        list_del(&pos->list);
+        kfree(pos);
+      }
+    }
+  }
+  rcu_read_unlock();
+
   mutex_unlock(&sleeping_tasks_mutex);
   schedule_delayed_work(&event_work, msecs_to_jiffies(50));
 }
@@ -331,69 +347,65 @@ static void find_tp(struct tracepoint *tp, void *priv){
 
 static int __init start_m(void) {
   struct tp_lookup sw = { .name = "sched_switch" };
-	struct tp_lookup wk = { .name = "sched_waking" };
+  struct tp_lookup wk = { .name = "sched_waking" };
+  struct task_struct *p, *t;
+  struct sleeping_task *node, *next;
   int err;
+
   my_bit_map = bitmap_zalloc(MAX_PID_DEFINE, GFP_KERNEL);
-  if(!my_bit_map){
+  if (!my_bit_map) {
     return -ENOMEM;
   }
+
   err = alloc_fifos();
-  if(err){
+  if (err) {
     goto err_bitmap;
   }
+
   err = kfifo_alloc(&history_fifo, HISTORY_FIFO_SIZE, GFP_KERNEL);
- if(err){
+  if (err) {
     goto err_fifos;
   }
+
   for_each_kernel_tracepoint(find_tp, &sw);
   for_each_kernel_tracepoint(find_tp, &wk);
   if (!sw.tp || !wk.tp) {
-    pr_err("свичь не найден ");
+    pr_err("tracepoint не найден\n");
     err = -ENOENT;
     goto err_kfifo;
   }
   found_swith = sw.tp;
   found_wakeup = wk.tp;
+
   my_dir = proc_mkdir("my_dir", NULL);
-  if(!my_dir){
+  if (!my_dir) {
     err = -ENOMEM;
     goto err_kfifo;
   }
-  if(!proc_create("dstat_info", 0400, my_dir, &my_proc_ops)){
+  if (!proc_create("dstat_info", 0400, my_dir, &my_proc_ops)) {
     err = -ENOMEM;
     goto err_proc;
   }
-   if(!proc_create("history", 0400, my_dir, &history_proc_ops)){
+  if (!proc_create("history", 0400, my_dir, &history_proc_ops)) {
     err = -ENOMEM;
     goto err_proc;
   }
-  INIT_DELAYED_WORK(&event_work, pars_event_llist_in_sleeping_tasks);
-  err = tracepoint_probe_register(found_swith, probe_sched_switch, NULL);
-  if(err){
-    goto err_proc;
-  }
-  err = tracepoint_probe_register(found_wakeup, probe_sched_wakeup, NULL);
-  if(err){
-    goto err_unreg_switch;
-  }
-  //
-  struct task_struct *p, *t;
   mutex_lock(&sleeping_tasks_mutex);
   rcu_read_lock();
-  for_each_process_thread(p, t){
+  for_each_process_thread(p, t) {
     struct sleeping_task *task;
 
     if ((READ_ONCE(t->__state) & (TASK_UNINTERRUPTIBLE | TASK_NOLOAD)) != TASK_UNINTERRUPTIBLE) {
       continue;
     }
-    if (t->pid <= 0 || t->pid >= MAX_PID_DEFINE){
-        continue;
+    if (t->pid <= 0 || t->pid >= MAX_PID_DEFINE) {
+      continue;
     }
-    if(test_and_set_bit(t->pid, my_bit_map)){
+    if (test_and_set_bit(t->pid, my_bit_map)) {
       continue;
     }
     task = kzalloc(sizeof(*task), GFP_ATOMIC);
-    if (!task){
+    if (!task) {
       clear_bit(t->pid, my_bit_map);
       continue;
     }
@@ -405,22 +417,42 @@ static int __init start_m(void) {
   }
   rcu_read_unlock();
   mutex_unlock(&sleeping_tasks_mutex);
-  //
+
+  INIT_DELAYED_WORK(&event_work, pars_event_llist_in_sleeping_tasks);
+
+  err = tracepoint_probe_register(found_swith, probe_sched_switch, NULL);
+  if (err) {
+    goto err_list;
+  }
+
+  err = tracepoint_probe_register(found_wakeup, probe_sched_wakeup, NULL);
+  if (err) {
+    goto err_unreg_switch;
+  }
+
   schedule_delayed_work(&event_work, msecs_to_jiffies(100));
   pr_info("hello\n");
   return 0;
-  err_unreg_switch:
-    tracepoint_probe_unregister(found_swith, probe_sched_switch, NULL);
-	  tracepoint_synchronize_unregister();
-  err_proc:
-    proc_remove(my_dir);
-  err_kfifo:
-    kfifo_free(&history_fifo);
-  err_fifos:
-    free_fifos();
-  err_bitmap:
-    bitmap_free(my_bit_map);
-    return err;
+
+err_unreg_switch:
+  tracepoint_probe_unregister(found_swith, probe_sched_switch, NULL);
+  tracepoint_synchronize_unregister();
+err_list:
+  mutex_lock(&sleeping_tasks_mutex);
+  list_for_each_entry_safe(node, next, &sleeping_tasks, list) {
+    list_del(&node->list);
+    kfree(node);
+  }
+  mutex_unlock(&sleeping_tasks_mutex);
+err_proc:
+  proc_remove(my_dir);
+err_kfifo:
+  kfifo_free(&history_fifo);
+err_fifos:
+  free_fifos();
+err_bitmap:
+  bitmap_free(my_bit_map);
+  return err;
 }
 
 static void __exit stop_m(void) {
