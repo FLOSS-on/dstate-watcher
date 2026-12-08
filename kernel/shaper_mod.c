@@ -278,45 +278,39 @@ static void pars_event_llist_in_sleeping_tasks(struct work_struct* work) {
 
 static void probe_sched_switch(void* data, bool preempt, struct task_struct* prev, struct task_struct* next, unsigned int prev_state) {
   struct sleep_event new_event;
+
   if (preempt || (prev_state & (TASK_UNINTERRUPTIBLE | TASK_NOLOAD)) != TASK_UNINTERRUPTIBLE) {
     return;
-}
-  if (this_cpu_inc_return(in_sched_probe) > 1) {
-    goto out_dec;
   }
+
+  if (test_and_set_bit(prev->pid, my_bit_map)) {
+    return;
+  }
+
   new_event.pid = prev->pid;
   new_event.type = SLEEP_YES;
   new_event.time_event_start = ktime_get_ns();
   get_task_comm(new_event.comm, prev);
-  int err;
-  err = kfifo_put(&this_cpu_ptr(&event_bufs)->fifo, new_event);
-  if(err){
-      set_bit(prev->pid, my_bit_map);
 
+  if (!kfifo_put(&this_cpu_ptr(&event_bufs)->fifo, new_event)) {
+    clear_bit(prev->pid, my_bit_map);
   }
-
-out_dec:
-    this_cpu_dec(in_sched_probe);
 }
 
 static void probe_sched_wakeup(void* data, struct task_struct* p) {
-    struct sleep_event new_event;
-  if(!test_and_clear_bit(p->pid, my_bit_map)){
-    return;
-  }
+  struct sleep_event new_event;
 
-  if(this_cpu_inc_return(in_sched_probe)>1){
-    goto out_dec;
+  if (!test_and_clear_bit(p->pid, my_bit_map)) {
+    return;
   }
 
   new_event.pid = p->pid;
   new_event.type = SLEEP_NO;
   new_event.time_event_start = ktime_get_ns();
 
-  kfifo_put(&this_cpu_ptr(&event_bufs)->fifo, new_event);
-
-out_dec:
-  this_cpu_dec(in_sched_probe);
+  if (!kfifo_put(&this_cpu_ptr(&event_bufs)->fifo, new_event)) {
+    set_bit(p->pid, my_bit_map);
+  }
 }
 
 
@@ -337,7 +331,7 @@ static void find_tp(struct tracepoint *tp, void *priv){
 
 static int __init start_m(void) {
   struct tp_lookup sw = { .name = "sched_switch" };
-	struct tp_lookup wk = { .name = "sched_wakeup" };
+	struct tp_lookup wk = { .name = "sched_waking" };
   int err;
   my_bit_map = bitmap_zalloc(MAX_PID_DEFINE, GFP_KERNEL);
   if(!my_bit_map){
